@@ -59,7 +59,7 @@ export function UploadDropzone() {
     catch (err) { setError((err as Error).message); setBusy(false); }
   }
   return <div className="upload-layout"><section className="panel">
-    <h2>Choose a recording</h2><p className="muted">Audio or video, processed on this machine.</p>
+    <h2>Choose a recording</h2><p className="muted">Audio or video, processed locally.</p>
     <div className={`dropzone ${dragging ? "dragging" : ""}`} onDragOver={event => { event.preventDefault(); if (!busy) setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={event => { event.preventDefault(); setDragging(false); void select(event.dataTransfer.files[0]); }}>
       <p><strong>Drop your recording here</strong></p><p className="muted small">WAV · MP3 · M4A · MP4 · MOV · WEBM · OGG · FLAC · AAC</p>
       <input ref={input} type="file" accept={accepted} aria-label="Choose audio or video recording" className="sr-only" disabled={!health || busy} onChange={event => { void select(event.target.files?.[0]); event.target.value = ""; }} />

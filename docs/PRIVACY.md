@@ -25,4 +25,4 @@ Model downloads contact Hugging Face. Uploaded recordings are never sent to that
 
 ## Access control
 
-This prototype has no multi-user access controls. Keep it on loopback and use a trusted machine.
+This local application has no multi-user access controls. Keep it on loopback and use a trusted computer.
