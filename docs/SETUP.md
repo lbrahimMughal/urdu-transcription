@@ -91,7 +91,7 @@ pnpm dev
 
 Open <http://127.0.0.1:3000>. API documentation: <http://127.0.0.1:8001/docs>. Health: <http://127.0.0.1:8001/api/health>.
 
-Port 8001 is used because port 8000 was occupied on the original development machine. Keep the API on loopback. Do not run multiple API workers because the job queue lives inside the API process.
+The examples use port 8001 to keep the API separate from other local services. Keep the API on loopback. Do not run multiple API workers because the job queue lives inside the API process.
 
 For a production frontend build:
 
@@ -109,7 +109,3 @@ NEXT_PUBLIC_API_URL=http://127.0.0.1:PORT/api
 ```
 
 This frontend variable is separate from the backend `.env`. Uploads go directly from the browser to FastAPI.
-
-## Share the project as a ZIP
-
-See [SHARED_ZIP_SETUP.md](SHARED_ZIP_SETUP.md) for a step-by-step guide to setting up a shared source ZIP on another Windows machine.

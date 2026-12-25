@@ -124,7 +124,7 @@ Optional browser tests need a running frontend and installed Google Chrome:
 pnpm test:e2e
 ```
 
-See [docs/TESTING.md](docs/TESTING.md) for real audio verification and the full demonstration procedure.
+See [docs/TESTING.md](docs/TESTING.md) for real audio verification and the full verification procedure.
 
 ## Project Structure
 
@@ -165,10 +165,9 @@ Good first areas: non-Windows setup instructions, mixed Urdu-English evaluation 
 - [Configuration](docs/CONFIGURATION.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [API reference](docs/API.md)
-- [Testing and demonstration](docs/TESTING.md)
+- [Testing and verification](docs/TESTING.md)
 - [Known limitations](docs/LIMITATIONS.md)
 - [Privacy and local storage](docs/PRIVACY.md)
-- [Delivery report](docs/DELIVERY.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## Privacy
