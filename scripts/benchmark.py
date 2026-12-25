@@ -29,16 +29,26 @@ from app.transcription.faster_whisper_engine import FasterWhisperEngine
 
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".mp4", ".mov", ".webm", ".ogg", ".flac", ".aac"}
 LANGUAGES = ("ur", "auto")
+HYPHEN_CHARACTERS = {"-", "\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212"}
+DECIMAL_SEPARATORS = {".", "\u066b"}
 
 
 def normalize_scoring_text(text: str) -> str:
-    """Remove punctuation (including Urdu punctuation) and lowercase Latin text."""
-    without_punctuation = "".join(
-        character
-        for character in text
-        if not unicodedata.category(character).startswith("P")
-    )
-    return normalize_text(without_punctuation.lower())
+    """Remove punctuation, keep decimal points between digits, turn hyphens into spaces, and lowercase Latin text."""
+    characters = list(text)
+    output: list[str] = []
+    for index, character in enumerate(characters):
+        if character in HYPHEN_CHARACTERS:
+            output.append(" ")
+            continue
+        if character in DECIMAL_SEPARATORS and index > 0 and index + 1 < len(characters):
+            if characters[index - 1].isdigit() and characters[index + 1].isdigit():
+                output.append(character)
+                continue
+        if unicodedata.category(character).startswith("P"):
+            continue
+        output.append(character)
+    return normalize_text("".join(output).lower())
 
 
 def redact_filenames(message: str, clip: dict) -> str:
@@ -101,30 +111,57 @@ def prepare_clips(
     return clips
 
 
+def summarize_results(results: list[dict]) -> dict:
+    scored = [clip for clip in results if clip["scored"]]
+    reference_words = sum(clip["reference_words"] for clip in scored)
+    word_errors = sum(clip["word_errors"] for clip in scored)
+    reference_chars = sum(clip["reference_chars"] for clip in scored)
+    char_errors = sum(clip["char_errors"] for clip in scored)
+    normalized_words = sum(clip["normalized_reference_words"] for clip in scored)
+    normalized_word_errors = sum(clip["normalized_word_errors"] for clip in scored)
+    normalized_chars = sum(clip["normalized_reference_chars"] for clip in scored)
+    normalized_char_errors = sum(clip["normalized_char_errors"] for clip in scored)
+    return {
+        "reference_words": reference_words,
+        "word_errors": word_errors,
+        "wer": word_errors / reference_words if reference_words else None,
+        "wer_normalized": (
+            normalized_word_errors / normalized_words if normalized_words else None
+        ),
+        "reference_chars": reference_chars,
+        "char_errors": char_errors,
+        "cer": char_errors / reference_chars if reference_chars else None,
+        "cer_normalized": (
+            normalized_char_errors / normalized_chars if normalized_chars else None
+        ),
+        "normalized_reference_words": normalized_words,
+        "normalized_reference_chars": normalized_chars,
+    }
+
+
 def run_language(language: str, model: str, clips: list[dict]) -> dict:
     settings = Settings(whisper_model=model, whisper_language=language)
     engine = FasterWhisperEngine(settings)
     engine.load()
     results = []
-    total_words = 0
-    total_word_errors = 0.0
-    total_chars = 0
-    total_char_errors = 0.0
     total_duration = 0.0
+    transcribed_duration = 0.0
     total_transcription_seconds = 0.0
 
     for clip in clips:
-        reference = clip["reference"]
-        reference_words = len(normalize_text(reference).split())
-        reference_chars = len(normalize_text(reference))
+        reference = normalize_text(clip["reference"])
+        reference_words = len(reference.split())
+        reference_chars = len(reference)
         hypothesis = ""
         elapsed = 0.0
         error = redact_filenames(clip["prepare_error"], clip) if clip["prepare_error"] else None
         segments = 0
         detected_language = None
+        speech_miss = False
+        transcribed = False
 
         if error is None and not clip["speech"]:
-            error = "No speech was detected by the Silero preflight."
+            speech_miss = True
         elif error is None:
             started = perf_counter()
             try:
@@ -133,6 +170,7 @@ def run_language(language: str, model: str, clips: list[dict]) -> dict:
                 hypothesis = " ".join(segment.text for segment in ordered)
                 segments = len(ordered)
                 detected_language = result.language
+                transcribed = True
             except ProcessingError as transcription_error:
                 error = redact_filenames(str(transcription_error), clip)
             finally:
@@ -141,7 +179,10 @@ def run_language(language: str, model: str, clips: list[dict]) -> dict:
         duration = clip["duration"]
         if duration is not None:
             total_duration += duration
-        total_transcription_seconds += elapsed
+        if transcribed:
+            if duration is not None:
+                transcribed_duration += duration
+            total_transcription_seconds += elapsed
 
         if error is None:
             normalized_reference = normalize_scoring_text(reference)
@@ -156,54 +197,41 @@ def run_language(language: str, model: str, clips: list[dict]) -> dict:
             char_errors = raw_cer * reference_chars
             normalized_word_errors = normalized_wer * normalized_words
             normalized_char_errors = normalized_cer * normalized_chars
-
-            total_words += reference_words
-            total_word_errors += word_errors
-            total_chars += reference_chars
-            total_char_errors += char_errors
         else:
             raw_wer = raw_cer = normalized_wer = normalized_cer = None
+            word_errors = char_errors = None
             normalized_words = normalized_chars = 0
-            normalized_word_errors = normalized_char_errors = 0.0
+            normalized_word_errors = normalized_char_errors = None
 
         results.append({
             "id": clip["id"],
             "duration": duration,
             "speech": clip["speech"],
             "scored": error is None,
+            "speech_miss": speech_miss,
+            "transcribed": transcribed,
             "wer": raw_wer,
             "cer": raw_cer,
             "wer_normalized": normalized_wer,
             "cer_normalized": normalized_cer,
-            "normalized_words": normalized_words,
+            "reference_words": reference_words,
+            "word_errors": word_errors,
+            "reference_chars": reference_chars,
+            "char_errors": char_errors,
+            "normalized_reference_words": normalized_words,
             "normalized_word_errors": normalized_word_errors,
-            "normalized_chars": normalized_chars,
+            "normalized_reference_chars": normalized_chars,
             "normalized_char_errors": normalized_char_errors,
             "segments": segments,
             "runtime": elapsed,
-            "rtf": elapsed / duration if duration else None,
+            "rtf": elapsed / duration if transcribed and duration else None,
             "detected_language": detected_language,
             "error": error,
         })
 
-    overall_wer = total_word_errors / total_words if total_words else None
-    overall_cer = total_char_errors / total_chars if total_chars else None
-    total_normalized_words = sum(clip["normalized_words"] for clip in results)
-    total_normalized_chars = sum(clip["normalized_chars"] for clip in results)
-    total_normalized_word_errors = sum(clip["normalized_word_errors"] for clip in results)
-    total_normalized_char_errors = sum(clip["normalized_char_errors"] for clip in results)
-    overall_wer_normalized = (
-        total_normalized_word_errors / total_normalized_words
-        if total_normalized_words
-        else None
-    )
-    overall_cer_normalized = (
-        total_normalized_char_errors / total_normalized_chars
-        if total_normalized_chars
-        else None
-    )
-    overall_rtf = total_transcription_seconds / total_duration if total_duration else None
-    failed = [clip for clip in results if clip["error"]]
+    excluded = [clip for clip in results if not clip["scored"]]
+    speech_misses = [clip["id"] for clip in results if clip["speech_miss"]]
+    summary = summarize_results(results)
     device = engine.device
     compute_type = engine.compute_type
     return {
@@ -214,23 +242,59 @@ def run_language(language: str, model: str, clips: list[dict]) -> dict:
         "settings": settings,
         "clips": results,
         "clip_count": len(results),
-        "scored_clip_count": len(results) - len(failed),
-        "failed_clip_count": len(failed),
-        "failed_clips": [{"id": clip["id"], "error": clip["error"]} for clip in failed],
+        "scored_clip_count": len(results) - len(excluded),
+        "evaluated_clip_count": len(results) - len(excluded),
+        "excluded_clip_count": len(excluded),
+        "excluded_clips": [
+            {"id": clip["id"], "reason": clip["error"]} for clip in excluded
+        ],
+        "speech_miss_count": len(speech_misses),
+        "speech_misses": speech_misses,
         "total_duration": total_duration,
-        "reference_words": total_words,
-        "word_errors": total_word_errors,
-        "wer": overall_wer,
-        "wer_normalized": overall_wer_normalized,
-        "reference_chars": total_chars,
-        "char_errors": total_char_errors,
-        "cer": overall_cer,
-        "cer_normalized": overall_cer_normalized,
-        "normalized_reference_words": total_normalized_words,
-        "normalized_reference_chars": total_normalized_chars,
+        "transcribed_duration": transcribed_duration,
+        "transcribed_clip_count": sum(1 for clip in results if clip["transcribed"]),
         "transcription_seconds": total_transcription_seconds,
-        "rtf": overall_rtf,
+        "rtf": (
+            total_transcription_seconds / transcribed_duration
+            if transcribed_duration
+            else None
+        ),
+        **summary,
     }
+
+
+def align_runs(runs: dict[str, dict]) -> dict[str, dict]:
+    """Restrict overall scores to the clips scored successfully in every language."""
+    by_language = {
+        language: {clip["id"]: clip for clip in runs[language]["clips"]}
+        for language in LANGUAGES
+    }
+    all_ids = [clip["id"] for clip in runs[LANGUAGES[0]]["clips"]]
+    common_ids: set[str] = set()
+    excluded_clips: list[dict] = []
+    for clip_id in all_ids:
+        reasons: list[str] = []
+        for language in LANGUAGES:
+            clip = by_language[language].get(clip_id)
+            if clip is None:
+                reasons.append(f"{language}: clip missing")
+            elif clip["error"]:
+                reasons.append(f"{language}: {clip['error']}")
+        if reasons:
+            excluded_clips.append({"id": clip_id, "reason": "; ".join(reasons)})
+        else:
+            common_ids.add(clip_id)
+
+    excluded_ids = [entry["id"] for entry in excluded_clips]
+    for run in runs.values():
+        included = [clip for clip in run["clips"] if clip["id"] in common_ids]
+        summary = summarize_results(included)
+        run.update(summary)
+        run["evaluated_clip_count"] = len(included)
+        run["excluded_clip_count"] = len(excluded_clips)
+        run["excluded_clips"] = excluded_clips
+        run["excluded_ids"] = excluded_ids
+    return runs
 
 
 def percent(value: float | None) -> str:
@@ -244,22 +308,25 @@ def seconds(value: float | None) -> str:
 def failure_patterns(runs: dict[str, dict]) -> list[str]:
     ur = runs["ur"]
     auto = runs["auto"]
+    excluded_ids = set(ur.get("excluded_ids", []))
     statements: list[str] = []
 
     if ur["wer"] is not None and auto["wer"] is not None:
         if ur["wer"] < auto["wer"]:
             statements.append(
-                f"Configured `ur` had lower overall WER than `auto` ({percent(ur['wer'])} vs {percent(auto['wer'])})."
+                f"Configured `ur` had lower overall WER than `auto` on the shared evaluated clips ({percent(ur['wer'])} vs {percent(auto['wer'])})."
             )
         elif auto["wer"] < ur["wer"]:
             statements.append(
-                f"Automatic detection had lower overall WER than configured `ur` ({percent(auto['wer'])} vs {percent(ur['wer'])})."
+                f"Automatic detection had lower overall WER than configured `ur` on the shared evaluated clips ({percent(auto['wer'])} vs {percent(ur['wer'])})."
             )
         else:
-            statements.append("Both language settings had the same overall WER.")
+            statements.append("Both language settings had the same overall WER on the shared evaluated clips.")
 
     ur_wins = auto_wins = ties = 0
     for ur_clip, auto_clip in zip(ur["clips"], auto["clips"]):
+        if ur_clip["id"] in excluded_ids:
+            continue
         if ur_clip["wer"] is None or auto_clip["wer"] is None:
             continue
         if ur_clip["wer"] < auto_clip["wer"]:
@@ -274,7 +341,9 @@ def failure_patterns(runs: dict[str, dict]) -> list[str]:
         high_error = [
             clip["id"]
             for clip in run["clips"]
-            if clip["wer"] is not None and clip["wer"] >= 0.5
+            if clip["id"] not in excluded_ids
+            and clip["wer"] is not None
+            and clip["wer"] >= 0.5
         ]
         if high_error:
             statements.append(
@@ -284,7 +353,7 @@ def failure_patterns(runs: dict[str, dict]) -> list[str]:
         if errored:
             statements.append(f"Processing problems using `{language}`: {'; '.join(errored)}.")
 
-    silent = [clip["id"] for clip in ur["clips"] if not clip["speech"]]
+    silent = [clip["id"] for clip in ur["clips"] if clip["speech_miss"]]
     if silent:
         statements.append(f"Clips with no detected speech: {', '.join(silent)}.")
     if not statements:
@@ -293,6 +362,7 @@ def failure_patterns(runs: dict[str, dict]) -> list[str]:
 
 
 def build_report(runs: dict[str, dict], clips: list[dict], command: str) -> str:
+    align_runs(runs)
     ur = runs["ur"]
     auto = runs["auto"]
     settings = ur["settings"]
@@ -318,19 +388,22 @@ def build_report(runs: dict[str, dict], clips: list[dict], command: str) -> str:
         f"| VAD threshold | {settings.vad_threshold} |",
         f"| VAD minimum speech (ms) | {settings.vad_min_speech_ms} |",
         f"| Clip count | {ur['clip_count']} |",
-        f"| Scored clips | `ur` {ur['scored_clip_count']}, `auto` {auto['scored_clip_count']} |",
-        f"| Excluded clips | `ur` {ur['failed_clip_count']}, `auto` {auto['failed_clip_count']} |",
+        f"| Evaluated clips (same set for `ur` and `auto`) | {ur['evaluated_clip_count']} |",
+        f"| Excluded clips | {ur['excluded_clip_count']} |",
+        f"| No-speech misses | {ur['speech_miss_count']} |",
         f"| Total duration (s) | {seconds(ur['total_duration'])} |",
+        f"| Transcribed duration (s) | {seconds(ur['transcribed_duration'])} |",
         "",
-        "RTF is the sum of transcription call time divided by total decoded audio duration. "
-        "The model is loaded before timing starts. Preprocessing time is excluded.",
+        "RTF is the sum of transcription call time divided by the duration of clips that were actually transcribed. "
+        "The model is loaded before timing starts. Preprocessing time is excluded. "
+        "Clips without detected speech, unreadable clips, and crashed transcriptions are excluded from RTF.",
         "",
         "## Overall results",
         "",
-        "Overall WER and CER are total errors divided by total reference length. "
-        "Clips that fail preprocessing or transcription are excluded from all overall scores.",
+        "Overall WER and CER are total errors divided by total reference length on the clips scored successfully in both language settings. "
+        "Clips that cannot be read or whose transcription crashes are excluded from both language settings and listed below.",
         "Raw scores keep punctuation and letter case as written. "
-        "Normalized scores remove punctuation (including Urdu punctuation) and lowercase Latin text.",
+        "Normalized scores remove punctuation (including Urdu punctuation), keep decimal points between digits, treat hyphens as spaces, and lowercase Latin text.",
         "",
         "| Language | WER (raw) | Word errors / reference words | CER (raw) | Character errors / reference chars | WER (normalized) | CER (normalized) | Transcription seconds | RTF |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -348,6 +421,8 @@ def build_report(runs: dict[str, dict], clips: list[dict], command: str) -> str:
     lines.extend([
         "",
         "## Per-clip results",
+        "",
+        "Overall results use only clips scored successfully in both language settings; see the excluded clips below.",
         "",
         "| Clip | Duration (s) | Speech detected | `ur` WER (raw) | `ur` CER (raw) | `ur` WER (normalized) | `ur` CER (normalized) | `ur` RTF | `auto` WER (raw) | `auto` CER (raw) | `auto` WER (normalized) | `auto` CER (normalized) | `auto` RTF | `auto` detected language |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -368,24 +443,38 @@ def build_report(runs: dict[str, dict], clips: list[dict], command: str) -> str:
 
     lines.extend([
         "",
+        "## No-speech misses",
+        "",
+        "Readable clips where the Silero preflight detected no speech are scored with an empty hypothesis. "
+        "This gives 100% WER and CER unless the reference is empty. These clips are not excluded.",
+        f"No-speech miss count: {ur['speech_miss_count']}.",
+        "",
+        "| Clip |",
+        "| --- |",
+    ])
+    if ur["speech_misses"]:
+        lines.extend(f"| {clip_id} |" for clip_id in ur["speech_misses"])
+    else:
+        lines.append("| None |")
+
+    lines.extend([
+        "",
         "## Excluded clips",
         "",
-        "Clips that fail preprocessing or transcription are excluded from WER and CER. "
-        f"Excluded clip count: `ur` {ur['failed_clip_count']}, `auto` {auto['failed_clip_count']}.",
+        "Only clips that cannot be read or whose transcription crashes are excluded. "
+        "Both language settings are scored on the same remaining clip set.",
+        f"Excluded clip count: {ur['excluded_clip_count']}.",
         "",
-        "| Language | Clip | Error |",
-        "| --- | --- | --- |",
+        "| Clip | Reason |",
+        "| --- | --- |",
     ])
-    excluded_rows = [
-        f"| `{language}` | {clip['id']} | {clip['error']} |"
-        for language in LANGUAGES
-        for clip in runs[language]["clips"]
-        if clip["error"]
-    ]
-    if excluded_rows:
-        lines.extend(excluded_rows)
+    if ur["excluded_clips"]:
+        lines.extend(
+            f"| {entry['id']} | {entry['reason']} |"
+            for entry in ur["excluded_clips"]
+        )
     else:
-        lines.append("| n/a | n/a | No clips were excluded. |")
+        lines.append("| None | No clips were excluded. |")
 
     lines.extend(["", "## Observed failure patterns", ""])
     lines.extend(f"- {statement}" for statement in failure_patterns(runs))
@@ -396,7 +485,7 @@ def build_report(runs: dict[str, dict], clips: list[dict], command: str) -> str:
         "- Results apply only to the local clips and human-reviewed references in `data/benchmark/`.",
         "- The sample is small and is not a general accuracy estimate for Urdu or Urdu-English speech.",
         "- Only the selected model and the `ur` and `auto` language settings are compared.",
-        "- Reference transcripts are not edited. Raw scores normalize whitespace only. Normalized scores also remove punctuation and lowercase Latin text.",
+        "- Reference transcripts are not edited. Raw scores normalize whitespace only. Normalized scores also remove punctuation, keep decimal points between digits, treat hyphens as spaces, and lowercase Latin text.",
         "- Error rates above 100% are possible when the hypothesis has many insertions.",
         "",
         "## Reproduce",
@@ -431,6 +520,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="urdu-benchmark-") as temp:
         clips = prepare_clips(pairs, audio, Path(temp))
         runs = {language: run_language(language, arguments.model, clips) for language in LANGUAGES}
+    align_runs(runs)
 
     command_parts = ["python", "scripts/benchmark.py"]
     if arguments.data_dir != ROOT / "data" / "benchmark":
@@ -444,7 +534,9 @@ def main() -> int:
     for language in LANGUAGES:
         run = runs[language]
         print(
-            f"{language}: clips={run['clip_count']} excluded={run['failed_clip_count']} duration={run['total_duration']:.2f}s "
+            f"{language}: clips={run['clip_count']} evaluated={run['evaluated_clip_count']} "
+            f"excluded={run['excluded_clip_count']} speech_misses={run['speech_miss_count']} "
+            f"duration={run['total_duration']:.2f}s "
             f"WER={percent(run['wer'])} CER={percent(run['cer'])} "
             f"WER_norm={percent(run['wer_normalized'])} CER_norm={percent(run['cer_normalized'])} "
             f"RTF={seconds(run['rtf'])} device={run['device']}/{run['compute_type']}"
